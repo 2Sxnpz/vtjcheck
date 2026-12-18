@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>วัด Vertical Jump อัตโนมัติ</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; background: #f2f5fa; color: #172033;
+      font-family: system-ui, sans-serif;
+    }
+    main { max-width: 700px; margin: auto; padding: 16px; }
+    h1 { font-size: 1.45rem; margin: 4px 0 8px; }
+    .card {
+      background: white; padding: 16px; margin: 12px 0;
+      border-radius: 14px; box-shadow: 0 2px 12px #18243a12;
+    }
+    video {
+      display: block; width: 100%; max-height: 62vh;
+      object-fit: contain; background: #111; border-radius: 10px;
+    }
+    button {
+      border: 0; border-radius: 10px; padding: 12px 14px;
+      margin: 5px 4px 5px 0; font: inherit; font-weight: 700;
+      background: #1769e0; color: white;
+    }
+    button.secondary { background: #e8eef8; color: #172033; }
+    button:disabled { opacity: .45; }
+    .muted { color: #5c6679; font-size: .92rem; line-height: 1.55; }
+    .status { min-height: 1.4em; font-weight: 600; }
+    .result { font-size: 2.6rem; font-weight: 850; color: #1769e0; }
+    label { display: block; margin-top: 8px; }
+    input { width: 100%; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>วัด Vertical Jump อัตโนมัติ</h1>
+  <p class="muted">กล้องตรวจจับเท้าเพื่อหาจังหวะเท้าพ้นพื้นและกลับมาแตะพื้น แล้วคำนวณความสูงให้</p>
+
+  <section class="card">
+    <video id="video" playsinline muted></video>
+    <button id="start">เปิดกล้อง</button>
+    <button id="calibrate" class="secondary" disabled>ตั้งค่าระดับพื้น</button>
+    <button id="stop" class="secondary" disabled>หยุดกล้อง</button>
+    <p id="status" class="status">กดเปิดกล้องเพื่อเริ่ม</p>
+    <p id="poseStatus" class="muted">กำลังรอการตรวจจับท่าทาง</p>
+  </section>
+
+  <section class="card">
+    <b>ความสูงกระโดดครั้งล่าสุด</b>
+    <div id="result" class="result">—</div>
+    <div id="detail" class="muted">ยืนให้นิ่งเพื่อตั้งค่าระดับพื้นก่อนกระโดด</div>
+    <label for="threshold" class="muted">
+      เกณฑ์ยกเท้าจากพื้น: <span id="thresholdValue">2.5%</span> ของความสูงภาพ
+    </label>
+    <input id="threshold" type="range" min="0.012" max="0.06" step="0.002" value="0.025">
+  </section>
+
+  <section class="card muted">
+    <b>วิธีใช้ให้ได้ผลดี</b>
+    <ul>
+      <li>วางโทรศัพท์นิ่ง ถ่ายจากด้านข้าง ให้เห็นเท้าและพื้นตลอดเวลา</li>
+      <li>ยืนในตำแหน่งที่จะกระโดด แล้วกด “ตั้งค่าระดับพื้น” และยืนนิ่งประมาณ 1 วินาที</li>
+      <li>เมื่อขึ้นสถานะพร้อมแล้ว กระโดดโดยไม่ขยับตำแหน่งเท้าไปข้างหน้า</li>
+      <li>ต้องเปิดอินเทอร์เน็ตขณะโหลดโมเดล AI ครั้งแรก</li>
+    </ul>
+    ผลเป็นค่าประมาณจากเวลาลอยตัว ไม่ใช่การวัดทางการแพทย์หรืออุปกรณ์ห้องปฏิบัติการ
+  </section>
+</main>
+
+<script type="module">
+import { FilesetResolver, PoseLandmarker }
+  from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const video = document.getElementById("video");
+const startBtn = document.getElementById("start");
+const calibrateBtn = document.getElementById("calibrate");
+const stopBtn = document.getElementById("stop");
+const statusEl = document.getElementById("status");
+const poseStatus = document.getElementById("poseStatus");
+const resultEl = document.getElementById("result");
+const detailEl = document.getElementById("detail");
+const thresholdInput = document.getElementById("threshold");
+const thresholdValue = document.getElementById("thresholdValue");
+
+const MODEL =
+  "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
+const WASM =
+  "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+
+let stream, landmarker, active = false, lastTimestamp = 0;
+let floorY = null, calibrationSamples = [];
+let calibrating = false, phase = "waiting";
+let takeoffCandidate = null, landingCandidate = null;
+let takeoffFrames = 0, landingFrames = 0;
+
+thresholdInput.addEventListener("input", () => {
+  thresholdValue.textContent = `${(Number(thresholdInput.value) * 100).toFixed(1)}%`;
+});
+
+function setStatus(text) {
+  statusEl.textContent = text;
+}
+
+function median(values) {
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[Math.floor(sorted.length / 2)];
+}
+
+// ใช้ส้นเท้าและปลายเท้าที่โมเดลมองเห็น
+function getFootBottom(landmarks) {
+  const ids = [29, 31, 30, 32]; // heel และ foot index ซ้าย/ขวา
+  const points = ids
+    .map(id => landmarks[id])
+    .filter(p => p && (p.visibility ?? 1) > 0.45);
+
+  if (points.length < 2) return null;
+  return Math.max(...points.map(p => p.y));
+}
+
+async function createLandmarker() {
+  const vision = await FilesetResolver.forVisionTasks(WASM);
+  const options = {
+    baseOptions: { modelAssetPath: MODEL, delegate: "GPU" },
+    runningMode: "VIDEO",
+    numPoses: 1,
+    minPoseDetectionConfidence: 0.5,
+    minTrackingConfidence: 0.5
+  };
+
+  try {
+    return await PoseLandmarker.createFromOptions(vision, options);
+  } catch {
+    options.baseOptions.delegate = "CPU";
+    return await PoseLandmarker.createFromOptions(vision, options);
+  }
+}
+
+startBtn.addEventListener("click", async () => {
+  startBtn.disabled = true;
+  setStatus("กำลังโหลด AI และเปิดกล้อง…");
+
+  try {
+    landmarker = await createLandmarker();
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: {
+        facingMode: { ideal: "environment" },
+        width: { ideal: 1280 },
+        height: { ideal: 720 }
+      }
+    });
+
+    video.srcObject = stream;
+    await video.play();
+    active = true;
+    calibrateBtn.disabled = false;
+    stopBtn.disabled = false;
+    setStatus("กล้องพร้อม — ยืนในตำแหน่งที่จะกระโดด แล้วตั้งค่าพื้น");
+    requestVideoFrame();
+  } catch (err) {
+    console.error(err);
+    setStatus("เปิดกล้องหรือโหลด AI ไม่สำเร็จ โปรดอนุญาตกล้องและลองใหม่");
+    startBtn.disabled = false;
+  }
+});
+
+calibrateBtn.addEventListener("click", () => {
+  calibrationSamples = [];
+  calibrating = true;
+  phase = "waiting";
+  takeoffCandidate = landingCandidate = null;
+  takeoffFrames = landingFrames = 0;
+  setStatus("กำลังตั้งค่าพื้น — ยืนนิ่งประมาณ 1 วินาที");
+});
+
+stopBtn.addEventListener("click", () => {
+  active = false;
+  if (stream) stream.getTracks().forEach(track => track.stop());
+  video.srcObject = null;
+  calibrateBtn.disabled = true;
+  stopBtn.disabled = true;
+  startBtn.disabled = false;
+  poseStatus.textContent = "กล้องหยุดแล้ว";
+  setStatus("หยุดกล้องแล้ว");
+});
+
+function requestVideoFrame() {
+  if (!active) return;
+
+  if ("requestVideoFrameCallback" in HTMLVideoElement.prototype) {
+    video.requestVideoFrameCallback((_, metadata) => {
+      processFrame(metadata.mediaTime * 1000);
+      requestVideoFrame();
+    });
+  } else {
+    requestAnimationFrame(() => {
+      if (video.readyState >= 2) processFrame(video.currentTime * 1000);
+      requestVideoFrame();
+    });
+  }
+}
+
+function processFrame(mediaMs) {
+  if (!active || !landmarker || video.readyState < 2) return;
+
+  const timestamp = Math.max(mediaMs, lastTimestamp + 0.01);
+  lastTimestamp = timestamp;
+
+  try {
+    const output = landmarker.detectForVideo(video, timestamp);
+    const landmarks = output.landmarks?.[0];
+
+    if (!landmarks) {
+      poseStatus.textContent = "ยังไม่เห็นร่างกายชัด — ถอยกล้องให้เห็นเท้าและลำตัว";
+      return;
+    }
+
+    const footY = getFootBottom(landmarks);
+    if (footY === null) {
+      poseStatus.textContent = "มองไม่เห็นเท้าชัด — ตรวจสอบว่ากล้องเห็นเท้าทั้งสองข้าง";
+      return;
+    }
+
+    poseStatus.textContent = "ตรวจจับร่างกายได้";
+
+    if (calibrating) {
+      calibrationSamples.push(footY);
+      if (calibrationSamples.length >= 35) {
+        floorY = median(calibrationSamples);
+        calibrating = false;
+        setStatus("ตั้งค่าพื้นแล้ว — พร้อมตรวจจับการกระโดด");
+      }
+      return;
+    }
+
+    if (floorY === null) return;
+
+    const threshold = Number(thresholdInput.value);
+    const airborne = footY < floorY - threshold;
+
+    if (phase === "waiting") {
+      if (airborne) {
+        if (takeoffFrames === 0) takeoffCandidate = timestamp;
+        takeoffFrames++;
+
+        if (takeoffFrames >= 2) {
+          phase = "flying";
+          takeoffCandidate ??= timestamp;
+          takeoffFrames = 0;
+          setStatus("ตรวจพบว่ากำลังกระโดด…");
+        }
+      } else {
+        takeoffFrames = 0;
+        takeoffCandidate = null;
+      }
+    } else if (phase === "flying") {
+      if (!airborne) {
+        if (landingFrames === 0) landingCandidate = timestamp;
+        landingFrames++;
+
+        if (landingFrames >= 2) {
+          const airtime = Math.max(0, (landingCandidate - takeoffCandidate) / 1000);
+          const heightCm = (9.81 * airtime * airtime / 8) * 100;
+
+          if (airtime > 0.12 && airtime < 2.5) {
+            resultEl.textContent = `${heightCm.toFixed(1)} ซม.`;
+            detailEl.textContent =
+              `เวลาลอยตัว ${airtime.toFixed(3)} วินาที · คำนวณจาก h = 9.81 × t² ÷ 8`;
+            setStatus("วัดเสร็จแล้ว — กระโดดได้อีกครั้งเมื่อพร้อม");
+          } else {
+            setStatus("จับเวลาได้ไม่ชัด ลองตั้งค่าพื้นใหม่และกระโดดอีกครั้ง");
+          }
+
+          phase = "waiting";
+          landingFrames = 0;
+          landingCandidate = null;
+          takeoffCandidate = null;
+        }
+      } else {
+        landingFrames = 0;
+        landingCandidate = null;
+      }
+    }
+  } catch (err) {
+    console.error(err);
+    setStatus("เกิดข้อผิดพลาดในการประมวลผลภาพ");
+  }
+}
+</script>
+</body>
+</html>
